@@ -308,3 +308,291 @@ def start_timer(
     monitor.task = asyncio.create_task(
         countdown(monitor)
     )
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_database()
+
+    load_monitors()
+
+    for monitor in monitors.values():
+        if monitor.status == "up":
+            start_timer(
+                monitor,
+                keep_deadline=True
+            )
+
+    yield
+
+    for monitor in monitors.values():
+        if (
+            monitor.task
+            and not monitor.task.done()
+        ):
+            monitor.task.cancel()
+
+    monitors.clear()
+
+
+app = FastAPI(
+    title="Pulse Check API",
+    description="A persistent dead man's switch.",
+    version="2.0.0",
+    lifespan=lifespan
+)
+
+
+def find_monitor(monitor_id: str) -> Monitor:
+    monitor = monitors.get(monitor_id)
+
+    if not monitor:
+        raise HTTPException(
+            status_code=404,
+            detail="Monitor not found"
+        )
+
+    return monitor
+
+
+def monitor_response(monitor: Monitor) -> dict:
+    remaining = (
+        max(
+            0,
+            (
+                monitor.deadline - utc_now()
+            ).total_seconds()
+        )
+        if monitor.status == "up"
+        else 0
+    )
+
+    return {
+        "id": monitor.id,
+        "timeout": monitor.timeout,
+        "alert_email": monitor.alert_email,
+        "status": monitor.status,
+        "last_heartbeat": (
+            monitor.last_heartbeat.isoformat()
+        ),
+        "deadline": (
+            monitor.deadline.isoformat()
+        ),
+        "seconds_remaining": round(
+            remaining,
+            2
+        ),
+        "alert_sent": monitor.alert_sent,
+        "alert_sent_at": (
+            monitor.alert_sent_at.isoformat()
+            if monitor.alert_sent_at
+            else None
+        ),
+        "alert_attempts": (
+            monitor.alert_attempts
+        ),
+        "last_alert_error": (
+            monitor.last_alert_error
+        ),
+    }
+
+
+@app.get("/health")
+async def health():
+    try:
+        with db_connection() as connection:
+            connection.execute("SELECT 1")
+
+        return {
+            "status": "healthy",
+            "database": "connected"
+        }
+
+    except sqlite3.Error as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Database unavailable: {error}"
+        )
+
+
+@app.post(
+    "/monitors",
+    status_code=status.HTTP_201_CREATED
+)
+async def create_monitor(
+    data: MonitorCreate
+):
+    if data.id in monitors:
+        raise HTTPException(
+            status_code=409,
+            detail="Monitor already exists"
+        )
+
+    monitor = Monitor(data)
+
+    monitors[data.id] = monitor
+
+    start_timer(monitor)
+
+    save_monitor(monitor)
+
+    return {
+        "message": (
+            f"Monitor {data.id} created"
+        ),
+        "status": monitor.status
+    }
+
+
+@app.get("/monitors")
+async def list_monitors():
+    return [
+        monitor_response(
+            monitors[key]
+        )
+        for key in sorted(monitors)
+    ]
+
+
+@app.get("/monitors/{monitor_id}")
+async def get_monitor(
+    monitor_id: str
+):
+    return monitor_response(
+        find_monitor(monitor_id)
+    )
+@app.post(
+    "/monitors/{monitor_id}/heartbeat"
+)
+async def heartbeat(
+    monitor_id: str
+):
+    monitor = find_monitor(monitor_id)
+
+    if monitor.status == "down":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Monitor is down; "
+                "use the recover endpoint"
+            )
+        )
+
+    monitor.status = "up"
+    monitor.last_heartbeat = utc_now()
+
+    monitor.alert_sent = False
+    monitor.alert_sent_at = None
+
+    monitor.alert_attempts = 0
+    monitor.last_alert_error = None
+
+    start_timer(monitor)
+
+    save_monitor(monitor)
+
+    return {
+        "message": (
+            f"Heartbeat received for {monitor_id}"
+        ),
+        "status": "up"
+    }
+
+
+@app.post(
+    "/monitors/{monitor_id}/pause"
+)
+async def pause_monitor(
+    monitor_id: str
+):
+    monitor = find_monitor(monitor_id)
+
+    if monitor.status == "down":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A down monitor cannot be paused"
+            )
+        )
+
+    if (
+        monitor.task
+        and not monitor.task.done()
+    ):
+        monitor.task.cancel()
+
+    monitor.status = "paused"
+
+    save_monitor(monitor)
+
+    return {
+        "message": (
+            f"Monitor {monitor_id} paused"
+        ),
+        "status": "paused"
+    }
+
+
+@app.post(
+    "/monitors/{monitor_id}/recover"
+)
+async def recover_monitor(
+    monitor_id: str
+):
+    monitor = find_monitor(monitor_id)
+
+    if monitor.status != "down":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Only a down monitor "
+                "needs recovery"
+            )
+        )
+
+    monitor.status = "up"
+    monitor.last_heartbeat = utc_now()
+
+    monitor.alert_sent = False
+    monitor.alert_sent_at = None
+
+    monitor.alert_attempts = 0
+    monitor.last_alert_error = None
+
+    start_timer(monitor)
+
+    save_monitor(monitor)
+
+    return {
+        "message": (
+            f"Monitor {monitor_id} recovered"
+        ),
+        "status": "up"
+    }
+
+
+@app.delete(
+    "/monitors/{monitor_id}",
+    status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_monitor(
+    monitor_id: str
+):
+    monitor = find_monitor(monitor_id)
+
+    if (
+        monitor.task
+        and not monitor.task.done()
+    ):
+        monitor.task.cancel()
+
+    del monitors[monitor_id]
+
+    with db_connection() as connection:
+        connection.execute(
+            "DELETE FROM monitors WHERE id = ?",
+            (monitor_id,)
+        )
+
+    return Response(
+        status_code=status.HTTP_204_NO_CONTENT
+    )
