@@ -161,3 +161,150 @@ def load_monitors() -> None:
         monitor.last_alert_error = row["last_alert_error"]
 
         monitors[monitor.id] = monitor
+
+def send_alert_email(monitor: Monitor, alert_time: str) -> bool:
+    gmail_address = os.getenv("GMAIL_ADDRESS")
+    gmail_app_password = os.getenv("GMAIL_APP_PASSWORD")
+
+    if not gmail_address or not gmail_app_password:
+        return False
+
+    message = EmailMessage()
+
+    message["Subject"] = (
+        f"CRITICAL: Device {monitor.id} is down"
+    )
+
+    message["From"] = gmail_address
+    message["To"] = monitor.alert_email
+
+    message.set_content(
+        f"Device {monitor.id} stopped sending heartbeats.\n"
+        f"The monitor timed out at {alert_time}.\n"
+        "Please investigate the device."
+    )
+
+    with smtplib.SMTP_SSL(
+        "smtp.gmail.com",
+        465,
+        timeout=15
+    ) as smtp:
+        smtp.login(
+            gmail_address,
+            gmail_app_password
+        )
+
+        smtp.send_message(message)
+
+    return True
+
+
+async def deliver_email(
+    monitor: Monitor,
+    alert_time: str
+) -> None:
+
+    if (
+        not os.getenv("GMAIL_ADDRESS")
+        or not os.getenv("GMAIL_APP_PASSWORD")
+    ):
+        monitor.last_alert_error = (
+            "Gmail is not configured"
+        )
+
+        save_monitor(monitor)
+
+        print(
+            "Email skipped: Gmail environment variables "
+            "are not configured.",
+            flush=True
+        )
+
+        return
+
+    for attempt in range(1, 4):
+        monitor.alert_attempts = attempt
+
+        try:
+            monitor.alert_sent = await asyncio.to_thread(
+                send_alert_email,
+                monitor,
+                alert_time
+            )
+
+            monitor.alert_sent_at = utc_now()
+            monitor.last_alert_error = None
+
+            save_monitor(monitor)
+
+            return
+
+        except Exception as error:
+            monitor.last_alert_error = str(error)
+
+            save_monitor(monitor)
+
+            if attempt < 3:
+                await asyncio.sleep(1)
+
+    print(
+        f"Email alert failed for {monitor.id}: "
+        f"{monitor.last_alert_error}",
+        flush=True
+    )
+
+
+async def countdown(monitor: Monitor) -> None:
+    try:
+        seconds_until_deadline = (
+            monitor.deadline - utc_now()
+        ).total_seconds()
+
+        await asyncio.sleep(
+            max(0, seconds_until_deadline)
+        )
+
+        monitor.status = "down"
+
+        alert_time = utc_now().isoformat()
+
+        save_monitor(monitor)
+
+        print(
+            json.dumps(
+                {
+                    "ALERT": (
+                        f"Device {monitor.id} is down!"
+                    ),
+                    "time": alert_time,
+                }
+            ),
+            flush=True
+        )
+
+        await deliver_email(
+            monitor,
+            alert_time
+        )
+
+    except asyncio.CancelledError:
+        pass
+
+
+def start_timer(
+    monitor: Monitor,
+    keep_deadline: bool = False
+) -> None:
+
+    if monitor.task and not monitor.task.done():
+        monitor.task.cancel()
+
+    if not keep_deadline:
+        monitor.deadline = (
+            utc_now()
+            + timedelta(seconds=monitor.timeout)
+        )
+
+    monitor.task = asyncio.create_task(
+        countdown(monitor)
+    )
