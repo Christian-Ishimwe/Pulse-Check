@@ -2,7 +2,7 @@
 
 # Pulse Check API
 
-![Tests](https://github.com/YOUR_GITHUB_USERNAME/YOUR_REPOSITORY/actions/workflows/tests.yml/badge.svg)
+![Tests](https://github.com/Christian-Ishimwe/Pulse-Check/actions/workflows/tests.yml/badge.svg)
 
 A small FastAPI service that acts as a **dead man's switch**. A device registers a monitor and must send heartbeats before its timeout expires. If it does not, the service marks it down and logs an alert.
 
