@@ -10,6 +10,7 @@ from email.message import EmailMessage
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Response, status
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, EmailStr, Field
 
 
@@ -395,6 +396,9 @@ def monitor_response(monitor: Monitor) -> dict:
         ),
     }
 
+@app.get("/")
+async def root():
+    return RedirectResponse(url='/docs')
 
 @app.get("/health")
 async def health():
