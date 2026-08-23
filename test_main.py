@@ -11,7 +11,9 @@ from main import Monitor, MonitorCreate, app, send_alert_email
 @pytest.fixture(autouse=True)
 def isolated_database(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        main, "DATABASE_URL", f"sqlite:///{(tmp_path / 'test.db').as_posix()}"
+        main,
+        "DATABASE_PATH",
+        str(tmp_path / "test.db"),
     )
 
 
